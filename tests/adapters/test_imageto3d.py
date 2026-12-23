@@ -247,6 +247,7 @@ class TestPricing:
         """The whole point. The spend gate treats a number as permission, so an
         invented price is worse than a missing one."""
         assert imageto3d.credits_for("meshy") == 30    # the credits ARE published
+        assert imageto3d.credits_for("meshy", texture=False) == 20
         assert imageto3d.price_for("meshy") is None    # the dollar rate is not
         assert imageto3d.price_for("rodin") is None
 
@@ -402,7 +403,21 @@ class TestPayloadPerBackend:
         payload = imageto3d.build_payload("meshy", image="data:image/png;base64,AA")
         assert payload["image_url"].startswith("data:image/png")
         assert payload["should_texture"] is True
-        assert payload["ai_model"] == "meshy-6"
+        assert payload["ai_model"] == "latest"
+        assert payload["texture_model"] == "meshy-7"
+        assert payload["target_formats"] == ["glb"]
+
+    def test_meshy_untextured_has_no_texture_settings(self):
+        payload = imageto3d.build_payload("meshy", image="x", texture=False,
+                                          model="meshy-7.5", out_format="obj")
+        assert payload["should_texture"] is False
+        assert "texture_model" not in payload
+        assert payload["ai_model"] == "meshy-7.5"
+        assert payload["target_formats"] == ["obj"]
+
+    def test_meshy_v2_does_not_accept_seed(self):
+        with pytest.raises(imageto3d.ImageTo3DError, match="does not offer 'seed'"):
+            imageto3d.build_payload("meshy", image="x", seed=0)
 
     def test_meshy_quad_is_an_enum_not_a_boolean(self):
         """Every other backend takes a bool. Writing True into `topology` would
@@ -412,7 +427,7 @@ class TestPayloadPerBackend:
         assert "quad" not in payload
 
     def test_meshy_turns_on_remesh_or_the_request_is_silently_ignored(self):
-        """should_remesh defaults FALSE on meshy-6, which makes topology and
+        """should_remesh defaults FALSE on latest, which makes topology and
         target_polycount no-ops. A request that quietly does none of what was
         asked is the failure this module exists not to have."""
         assert imageto3d.build_payload(
@@ -539,6 +554,13 @@ class TestInputPlate:
             with pytest.raises(imageto3d.ImageTo3DError, match="not found"):
                 call(tmp_path / "gone.png")
 
+    def test_webp_data_uri_does_not_depend_on_the_system_mime_table(self, tmp_path,
+                                                                 monkeypatch):
+        monkeypatch.setattr(imageto3d.mimetypes, "guess_type", lambda _: (None, None))
+        f = tmp_path / "plate.webp"
+        f.write_bytes(b"webp bytes")
+        assert imageto3d.data_uri(f) == "data:image/webp;base64,d2VicCBieXRlcw=="
+
 
 class TestErrors:
     def _http(self, monkeypatch, code, body=b"{}"):
@@ -621,6 +643,76 @@ class TestSubmitGuards:
     def test_poll_refuses_on_a_synchronous_backend(self):
         with pytest.raises(imageto3d.ImageTo3DError, match="synchronous"):
             imageto3d.poll("stability", "t")
+
+
+class TestMeshyV2:
+    @pytest.fixture()
+    def responses(self, monkeypatch):
+        from bgate_adapters import _http
+
+        replies = iter(())
+        def mock(responses):
+            nonlocal replies
+            replies = iter(responses)
+
+        def request(method, url, **kwargs):
+            expected_method, expected_url, status, body = next(replies)
+            assert (method, url) == (expected_method, expected_url)
+            if url.startswith("https://api.meshy.ai/"):
+                assert kwargs["headers"]["Authorization"] == "Bearer fake-key"
+                assert kwargs["headers"]["User-Agent"].startswith("BuildersGate/")
+            if method == "POST":
+                assert kwargs["json"]["image_url"].startswith("data:image/png;base64,")
+                assert kwargs["json"]["target_formats"] == ["fbx"]
+                assert kwargs["json"]["texture_model"] == "meshy-7"
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+            return _http.Response(status, raw, {}, url)
+
+        monkeypatch.setenv("MESHY_API_KEY", "fake-key")
+        monkeypatch.setattr(_http, "request", request)
+        monkeypatch.setattr(_http, "_sleep", lambda *_: None)
+        yield mock
+        assert next(replies, None) is None
+
+    def test_reads_the_task_and_downloads_the_requested_artifact(self, responses,
+                                                             plate, tmp_path):
+        create = "https://api.meshy.ai/openapi/v2/image-to-3d"
+        task = "https://api.meshy.ai/openapi/v2/tasks/task-1"
+        asset = "https://assets.meshy.ai/model.fbx"
+        responses([
+            ("POST", create, 202, {"id": "task-1", "status": "PENDING"}),
+            ("GET", task, 200, {"status": "IN_PROGRESS", "output": None}),
+            ("GET", task, 200, {"status": "SUCCEEDED", "output": {
+                "model_urls": {"fbx": asset}}}),
+            ("GET", asset, 200, b"fbx bytes"),
+        ])
+        output = tmp_path / "mesh.fbx"
+        result = imageto3d.generate(plate, output, backend="meshy", out_format="fbx")
+        assert result["ok"] is True
+        assert result["task"] == "task-1"
+        assert output.read_bytes() == b"fbx bytes"
+
+    def test_success_without_an_artifact_is_not_a_draft(self, responses, plate,
+                                                        tmp_path):
+        responses([
+            ("POST", "https://api.meshy.ai/openapi/v2/image-to-3d", 202,
+             {"id": "task-1", "status": "PENDING"}),
+            ("GET", "https://api.meshy.ai/openapi/v2/tasks/task-1", 200,
+             {"status": "SUCCEEDED", "output": {"model_urls": {}}}),
+        ])
+        output = tmp_path / "mesh.fbx"
+        result = imageto3d.generate(plate, output, backend="meshy", out_format="fbx")
+        assert result["ok"] is False
+        assert "returned no model" in result["error"]
+        assert not output.exists()
+
+    def test_poll_reads_v2_task_error(self, responses):
+        responses([
+            ("GET", "https://api.meshy.ai/openapi/v2/tasks/task-1", 200,
+             {"status": "FAILED", "task_error": {"message": "Image rejected"}}),
+        ])
+        with pytest.raises(imageto3d.ImageTo3DError, match="FAILED: Image rejected"):
+            imageto3d.poll("meshy", "task-1")
 
 
 class TestResultShape:

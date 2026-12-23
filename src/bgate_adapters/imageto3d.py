@@ -72,6 +72,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
 
@@ -885,34 +886,31 @@ BACKENDS: dict[str, dict] = {
     },
     "meshy": {
         "kind": "hosted",
-        "label": "Meshy (openapi v1)",
+        "label": "Meshy (openapi v2)",
         "env": "MESHY_API_KEY",
-        "base": "https://api.meshy.ai/openapi/v1",
+        "base": "https://api.meshy.ai/openapi/v2",
         "submit_path": "/image-to-3d",
-        "poll_path": "/image-to-3d/{task}",
+        "poll_path": "/tasks/{task}",
         "auth": "bearer",
         # Takes a data URI directly in image_url — no upload hop, which for a
         # pipeline whose every input is a local PNG is materially simpler.
         "image_mode": "field",
-        "task_key": "result",
+        "task_key": "id",
         "status_key": "status",
+        "task_error_key": "task_error.message",
         "done": ("SUCCEEDED",),
         "dead": ("FAILED", "CANCELED"),
         "running": ("PENDING", "IN_PROGRESS"),
-        "result_keys": ("model_urls.glb",),
+        "result_keys": ("output.model_urls.{format}",),
         "url_ttl_s": 259200,             # three days; `expires_at` is on the
                                          # response
         "static": {},
-        "default_model": "meshy-6",
+        "default_model": "latest",
         "fields": {"image": "image_url", "texture": "should_texture",
                    "pbr": "enable_pbr", "face_count": "target_polycount",
-                   "model": "ai_model", "pose": "pose_mode", "seed": "seed"},
-        # `quad` is not a boolean here, and `should_remesh` defaults to FALSE on
-        # meshy-6 — so topology and polycount are SILENTLY IGNORED unless it is
-        # switched on. Handled in _quirks_meshy, because a silently dropped
-        # request is exactly the failure this module exists not to have.
+                   "model": "ai_model", "pose": "pose_mode"},
         "quirks": "meshy",
-        "credits": {"base": 30, "untextured": 30, "rig": 5, "animation": 3},
+        "credits": {"base": 30, "untextured": 20, "rig": 5, "animation": 3},
         # NOT PUBLISHED. The Pro bundle is $20 for 1000 credits, which divides
         # to $0.02, but that is arithmetic on a no-rollover bundle rather than a
         # rate Meshy states. price_for returns None here on purpose.
@@ -922,8 +920,7 @@ BACKENDS: dict[str, dict] = {
             "to about $0.02/credit ($20 for 1000, no rollover), making a "
             "textured generation roughly $0.60 — twice Tripo — but that is "
             "derived, not quoted, so it is not treated as a price."),
-        "supports": {"texture", "pbr", "face_count", "quad", "pose", "seed",
-                     "rig"},
+        "supports": {"texture", "pbr", "face_count", "quad", "pose", "rig"},
         "formats": ("glb", "fbx", "obj", "usdz", "stl", "3mf"),
         "rigged": "separate-task",
         # HUMANOID ONLY, and three constraints the docs state outright: over
@@ -1475,7 +1472,7 @@ def data_uri(path: str | os.PathLike[str]) -> str:
     p = Path(path)
     if not p.is_file():
         raise ImageTo3DError(f"input image not found: {p}")
-    mime = mimetypes.guess_type(p.name)[0]
+    mime = _UPLOAD_MIME.get(p.suffix.lower()) or mimetypes.guess_type(p.name)[0]
     if not mime or not mime.startswith("image/"):
         raise ImageTo3DError(f"unsupported input type {p.suffix!r} — png/jpg/webp only")
     return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
@@ -1503,6 +1500,12 @@ def _headers(backend: str, key: str) -> dict:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if spec.get("auth") == "bearer" and key:
         headers["Authorization"] = f"Bearer {key}"
+    if backend == "meshy":
+        try:
+            release = version("builders-gate")
+        except PackageNotFoundError:
+            release = "unknown"
+        headers["User-Agent"] = f"BuildersGate/{release}"
     return headers
 
 
@@ -1667,7 +1670,9 @@ def build_payload(backend: str, *, image: str = "", image_token: str = "",
             "— build_payload does not apply; submit() handles it")
 
     asked = {"texture": texture, "pbr": pbr, "quad": quad,
-             "face_count": face_count, "seed": seed, "steps": steps,
+             "face_count": face_count,
+             "seed": seed is not None if backend == "meshy" else seed,
+             "steps": steps,
              "guidance": guidance, "octree_resolution": octree_resolution,
              "pose": pose, "orientation": orientation,
              "texture_resolution": texture_resolution,
@@ -1742,25 +1747,22 @@ def build_payload(backend: str, *, image: str = "", image_token: str = "",
 
     quirk = spec.get("quirks")
     if quirk == "meshy":
-        _quirks_meshy(payload, quad=quad, face_count=face_count)
+        _quirks_meshy(payload, quad=quad, face_count=face_count,
+                      out_format=out_format)
     return payload
 
 
-def _quirks_meshy(payload: dict, *, quad: bool, face_count: Optional[int]) -> None:
-    """Two Meshy traps that a rename cannot fix.
+def _quirks_meshy(payload: dict, *, quad: bool, face_count: Optional[int],
+                  out_format: str) -> None:
+    payload["target_formats"] = [out_format]
+    if payload["should_texture"]:
+        payload["texture_model"] = "meshy-7"
+    else:
+        payload.pop("enable_pbr", None)
 
-    `topology` is an ENUM ("quad" | "triangle"), not the boolean every other
-    backend uses — so the generic `quad: True` would have written a bool into a
-    string field.
-
-    And `should_remesh` defaults to FALSE on meshy-6, which means `topology` and
-    `target_polycount` are both SILENTLY IGNORED unless it is switched on. A
-    request that quietly does none of what was asked is exactly the failure this
-    module exists not to have, so asking for either turns it on.
-    """
     if quad:
         payload["topology"] = "quad"
-        payload.pop("quad", None)
+    # Standard models ignore both topology and polycount without a remesh.
     if quad or face_count is not None:
         payload["should_remesh"] = True
 
@@ -2008,7 +2010,8 @@ def poll(backend: str, task: str, *, root: Any = None, timeout: float = 900.0,
         if state in (spec.get("dead") or ()):
             raise ImageTo3DError(
                 f"{spec['label']} job {state}: "
-                + str(last.get("error") or last.get("message")
+                + str(_dig(last, spec.get("task_error_key", "error"))
+                      or last.get("error") or last.get("message")
                       or "no reason given")[:300])
         if state and state not in (spec.get("running") or ()):
             # An unknown state is not an excuse to spin — say so and stop.
@@ -2394,7 +2397,7 @@ def _run_job(backend: str, image_path, out_path, *, root, timeout: float,
         if blob:
             return _write_b64(str(blob), out_path), task
     for key in spec.get("result_keys") or ():
-        url = _dig(done, key)
+        url = _dig(done, key.format(format=options.get("out_format", DEFAULT_FORMAT)))
         if url:
             return download(str(url), out_path, timeout=300.0), task
     raise ImageTo3DError(
